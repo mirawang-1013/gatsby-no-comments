@@ -1,0 +1,233 @@
+
+
+import { store, emitter } from "../redux"
+import { IAddPendingTemplateDataWriteAction } from "../redux/types"
+import { clearDirtyQueriesListToEmitViaWebsocket } from "../redux/actions/internal"
+import { Server as HTTPSServer } from "https"
+import { Server as HTTPServer } from "http"
+import { IPageDataWithQueryResult } from "../utils/page-data"
+import url from "url"
+import { findPageByPath } from "./find-page-by-path"
+import { Server as SocketIO, Socket } from "socket.io"
+import { getPageMode } from "./page-mode"
+
+export interface IPageOrSliceQueryResult {
+  id: string
+  result?: IPageDataWithQueryResult
+}
+
+export interface IStaticQueryResult {
+  id: string
+  result: unknown 
+}
+
+type QueryResultsMap = Map<string, IStaticQueryResult>
+
+interface IClientInfo {
+  activePath: string | null
+  socket: Socket
+}
+
+export class WebsocketManager {
+  activePaths: Set<string> = new Set()
+  clients: Set<IClientInfo> = new Set()
+  errors: Map<string, string> = new Map()
+  staticQueryResults: QueryResultsMap = new Map()
+  websocket: SocketIO | undefined
+
+  init = ({ server }: { server: HTTPSServer | HTTPServer }): SocketIO => {
+    
+    const websocket = new SocketIO(server, {
+      
+      
+      
+      pingTimeout: 30000,
+      
+      cors: {
+        origin: true,
+      },
+      cookie: true,
+    })
+    this.websocket = websocket
+
+    const updateServerActivePaths = (): void => {
+      const serverActivePaths = new Set<string>()
+      for (const client of this.clients) {
+        if (client.activePath) {
+          serverActivePaths.add(client.activePath)
+        }
+      }
+      this.activePaths = serverActivePaths
+    }
+
+    websocket.on(`connection`, socket => {
+      const clientInfo: IClientInfo = {
+        activePath: null,
+        socket,
+      }
+      this.clients.add(clientInfo)
+
+      const setActivePath = (
+        newActivePath: string | null,
+        fallbackTo404: boolean = false
+      ): void => {
+        let activePagePath: string | null = null
+        if (newActivePath) {
+          const page = findPageByPath(
+            store.getState(),
+            newActivePath,
+            fallbackTo404
+          )
+
+          if (page) {
+            
+            
+            if (getPageMode(page) === `SSR`) {
+              activePagePath = newActivePath
+            } else {
+              activePagePath = page.path
+            }
+          }
+        }
+        clientInfo.activePath = activePagePath
+        updateServerActivePaths()
+      }
+
+      if (socket?.handshake?.headers?.referer) {
+        const path = url.parse(socket.handshake.headers.referer).path
+        setActivePath(path, true)
+      }
+
+      this.errors.forEach((message, errorID) => {
+        socket.send({
+          type: `overlayError`,
+          payload: {
+            id: errorID,
+            message,
+          },
+        })
+      })
+
+      socket.on(`registerPath`, (path: string): void => {
+        setActivePath(path, true)
+      })
+
+      socket.on(`disconnect`, (): void => {
+        setActivePath(null)
+        this.clients.delete(clientInfo)
+      })
+
+      socket.on(`unregisterPath`, (_path: string): void => {
+        setActivePath(null)
+      })
+    })
+
+    if (process.env.GATSBY_QUERY_ON_DEMAND) {
+      
+      const boundEmitStalePageDataPathsFromDirtyQueryTracking =
+        this.emitStalePageDataPathsFromDirtyQueryTracking.bind(this)
+      emitter.on(
+        `CREATE_PAGE`,
+        boundEmitStalePageDataPathsFromDirtyQueryTracking
+      )
+      emitter.on(
+        `CREATE_NODE`,
+        boundEmitStalePageDataPathsFromDirtyQueryTracking
+      )
+      emitter.on(
+        `DELETE_NODE`,
+        boundEmitStalePageDataPathsFromDirtyQueryTracking
+      )
+      emitter.on(
+        `QUERY_EXTRACTED`,
+        boundEmitStalePageDataPathsFromDirtyQueryTracking
+      )
+    }
+
+    
+    emitter.on(
+      `ADD_PENDING_TEMPLATE_DATA_WRITE`,
+      this.emitStalePageDataPathsFromStaticQueriesAssignment.bind(this)
+    )
+
+    return websocket
+  }
+
+  getSocket = (): SocketIO | undefined => this.websocket
+
+  emitStaticQueryData = (data: IStaticQueryResult): void => {
+    this.staticQueryResults.set(data.id, data)
+
+    if (this.websocket) {
+      this.websocket.send({ type: `staticQueryResult`, payload: data })
+    }
+  }
+
+  emitPageData = (data: IPageOrSliceQueryResult): void => {
+    if (this.websocket) {
+      this.websocket.send({ type: `pageQueryResult`, payload: data })
+    }
+  }
+
+  emitSliceData = (data: IPageOrSliceQueryResult): void => {
+    if (this.websocket) {
+      this.websocket.send({ type: `sliceQueryResult`, payload: data })
+    }
+  }
+
+  emitError = (id: string, message?: string): void => {
+    if (message) {
+      this.errors.set(id, message)
+    } else {
+      this.errors.delete(id)
+    }
+
+    if (this.websocket) {
+      this.websocket.send({
+        type: `overlayError`,
+        payload: { id, message },
+      })
+    }
+  }
+
+  emitStalePageDataPathsFromDirtyQueryTracking(): void {
+    const dirtyQueries =
+      store.getState().queries.dirtyQueriesListToEmitViaWebsocket
+
+    if (this.emitStalePageDataPaths(dirtyQueries)) {
+      store.dispatch(clearDirtyQueriesListToEmitViaWebsocket())
+    }
+  }
+
+  emitStalePageDataPathsFromStaticQueriesAssignment(
+    pendingTemplateDataWrite: IAddPendingTemplateDataWriteAction
+  ): void {
+    this.emitStalePageDataPaths(
+      Array.from(pendingTemplateDataWrite.payload.pages)
+    )
+  }
+
+  emitStalePageDataPaths(stalePageDataPaths: Array<string>): boolean {
+    if (stalePageDataPaths.length > 0) {
+      if (this.websocket) {
+        this.websocket.send({
+          type: `stalePageData`,
+          payload: { stalePageDataPaths },
+        })
+
+        return true
+      }
+    }
+    return false
+  }
+
+  emitStaleServerData(): boolean {
+    if (this.websocket) {
+      this.websocket.send({ type: `staleServerData` })
+      return true
+    }
+    return false
+  }
+}
+
+export const websocketManager: WebsocketManager = new WebsocketManager()
